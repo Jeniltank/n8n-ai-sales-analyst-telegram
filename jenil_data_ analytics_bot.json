@@ -1,0 +1,176 @@
+{
+  "name": "jenil_data_ analytics_bot",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 10
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        0
+      ],
+      "id": "096c81c8-2352-48d4-89e6-b1564aa7b0e5",
+      "name": "Schedule Trigger"
+    },
+    {
+      "parameters": {
+        "url": "https://docs.google.com/spreadsheets/d/e/2PACX-1vQ6C4qHrv3qRcaITUsgxmvOR9oAi737AaRSE1WE8aIh4cL2UYT7mz3u_Fyoq48nvPE8f-spKPFkSqzs/pub?output=csv",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        208,
+        -96
+      ],
+      "id": "3b65b003-0f8c-4ca4-8557-4249d8a6f69d",
+      "name": "HTTP Request"
+    },
+    {
+      "parameters": {
+        "jsCode": "// AI Data Analyst: the code calculates every number, the AI only explains them.\n\nconst REPORT_DATE = '';      // Leave empty for yesterday (or latest date in sheet). For testing, try '2026-12-08'.\nconst ALERT_THRESHOLD = 25;  // % change vs normal that counts as an alert.\n\n// Proper CSV line parser (handles quotes and commas inside \"₹1,299\")\nfunction parseCSVLine(line) {\n  const result = [];\n  let current = '';\n  let inQuotes = false;\n  for (let i = 0; i < line.length; i++) {\n    const ch = line[i];\n    if (ch === '\"') {\n      inQuotes = !inQuotes;\n    } else if (ch === ',' && !inQuotes) {\n      result.push(current.trim());\n      current = '';\n    } else {\n      current += ch;\n    }\n  }\n  result.push(current.trim());\n  return result;\n}\n\n// Convert \"₹1,299\" or \"₹899\" into a clean number (1299 / 899)\nfunction parseMoney(val) {\n  if (!val) return 0;\n  return Number(String(val).replace(/[₹,\\s\"]/g, '')) || 0;\n}\n\n// 1. Turn the CSV text from the Google Sheet into rows\nconst csv = $input.first().json.data;\nconst lines = csv.trim().split(/\\r?\\n/);\nconst header = parseCSVLine(lines[0]);\nconst rows = lines.slice(1).map(line => {\n  const values = parseCSVLine(line);\n  const row = {};\n  header.forEach((h, i) => (row[h] = (values[i] || '').trim()));\n  row.revenue = parseMoney(row.revenue);\n  row.unit_price = parseMoney(row.unit_price);\n  row.quantity = Number(row.quantity) || 0;\n  return row;\n});\n\n// 2. Pick the report date\nconst allDates = new Set(rows.map(r => r.order_date));\nconst sortedDates = [...allDates].filter(Boolean).sort();\nconst yesterday = $now.minus({ days: 1 }).toFormat('yyyy-MM-dd');\n\nlet reportDate = REPORT_DATE || (allDates.has(yesterday) ? yesterday : sortedDates[sortedDates.length - 1]);\nconst shift = (date, days) => DateTime.fromISO(date).plus({ days }).toFormat('yyyy-MM-dd');\n\nif (!allDates.has(reportDate)) {\n  return [{ json: { error: `No sales data found for ${reportDate}. Available range: ${sortedDates[0]} to ${sortedDates[sortedDates.length - 1]}` } }];\n}\n\n// 3. Helpers\nfunction summary(date) {\n  const day = rows.filter(r => r.order_date === date);\n  const byCity = {};\n  const byCategory = {};\n  let revenue = 0;\n  for (const r of day) {\n    revenue += r.revenue;\n    byCity[r.city] = (byCity[r.city] || 0) + r.revenue;\n    byCategory[r.category] = (byCategory[r.category] || 0) + r.revenue;\n  }\n  return { orders: day.length, revenue, byCity, byCategory };\n}\nconst avg = arr => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0);\nconst pct = (now, base) => (base ? Math.round(((now - base) / base) * 1000) / 10 : 0);\nconst rupees = n => '₹' + Math.round(n || 0).toLocaleString('en-IN');\n\n// 4. \"Normal\" = average of the same weekday over the last 4 weeks\nconst pastDates = [1, 2, 3, 4].map(w => shift(reportDate, -7 * w)).filter(d => allDates.has(d));\nconst past = pastDates.map(summary);\nconst today = summary(reportDate);\nconst previousDay = summary(shift(reportDate, -1));\nconst dayName = DateTime.fromISO(reportDate).toFormat('cccc');\n\n// 5. City breakdown, sorted by revenue\nconst cities = Object.keys(today.byCity)\n  .map(city => {\n    const normal = avg(past.map(p => p.byCity[city] || 0));\n    return { city, revenue: today.byCity[city], normal, change_vs_normal_pct: pct(today.byCity[city], normal) };\n  })\n  .sort((a, b) => b.revenue - a.revenue);\n\nconst topCategory = Object.keys(today.byCategory).sort(\n  (a, b) => today.byCategory[b] - today.byCategory[a]\n)[0] || 'N/A';\n\n// 6. Alerts: anything far away from normal\nconst totalChangeVsNormal = pct(today.revenue, avg(past.map(p => p.revenue)));\nconst alerts = [];\nif (past.length > 0 && Math.abs(totalChangeVsNormal) >= ALERT_THRESHOLD) {\n  alerts.push(`Total revenue ${totalChangeVsNormal > 0 ? 'up' : 'down'} ${Math.abs(totalChangeVsNormal)}% vs a normal ${dayName}`);\n}\nfor (const c of cities) {\n  if (past.length > 0 && Math.abs(c.change_vs_normal_pct) >= ALERT_THRESHOLD) {\n    alerts.push(`${c.city} revenue ${c.change_vs_normal_pct > 0 ? 'up' : 'down'} ${Math.abs(c.change_vs_normal_pct)}% vs a normal ${dayName}`);\n  }\n}\n\n// 7. Chart image: a free QuickChart link that Telegram sends as a photo\nconst barColor = c =>\n  Math.abs(c.change_vs_normal_pct) >= ALERT_THRESHOLD\n    ? (c.change_vs_normal_pct > 0 ? '#16a34a' : '#dc2626') // green = big jump, red = big drop\n    : '#2563eb';                                            // blue = normal day\n\nconst chart = {\n  type: 'bar',\n  data: {\n    labels: cities.map(c => `${c.city} (${c.change_vs_normal_pct > 0 ? '+' : ''}${c.change_vs_normal_pct}%)`),\n    datasets: [\n      {\n        label: `Normal ${dayName} (avg of last ${past.length || 0})`,\n        data: cities.map(c => Math.round(c.normal / 1000)),\n        backgroundColor: '#cbd5e1',\n        datalabels: { display: false },\n      },\n      {\n        label: `${dayName} ${reportDate}`,\n        data: cities.map(c => Math.round(c.revenue / 1000)),\n        backgroundColor: cities.map(barColor),\n      },\n    ],\n  },\n  options: {\n    title: { display: true, text: `Revenue by city vs a normal ${dayName} (Rs thousand)`, fontSize: 20 },\n    legend: { position: 'bottom' },\n    scales: { yAxes: [{ ticks: { beginAtZero: true } }] },\n    plugins: { datalabels: { anchor: 'end', align: 'top', color: '#111', font: { weight: 'bold' } } },\n  },\n};\nconst chartUrl = 'https://quickchart.io/chart?w=900&h=500&bkg=white&f=png&c=' + encodeURIComponent(JSON.stringify(chart));\n\n// 8. Final output for the AI\nreturn [{\n  json: {\n    report_date: reportDate,\n    day: dayName,\n    total_revenue: rupees(today.revenue),\n    orders: today.orders,\n    avg_order_value: rupees(today.orders ? today.revenue / today.orders : 0),\n    revenue_change_vs_previous_day_pct: pct(today.revenue, previousDay.revenue),\n    revenue_change_vs_normal_pct: totalChangeVsNormal,\n    top_city: cities[0] ? cities[0].city : 'N/A',\n    top_category: topCategory,\n    city_breakdown: cities.map(c => ({ city: c.city, revenue: rupees(c.revenue), change_vs_normal_pct: c.change_vs_normal_pct })),\n    alerts,\n    has_alert: alerts.length > 0,\n    chart_url: chartUrl,\n  },\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        384,
+        32
+      ],
+      "id": "cd34f33b-b347-4377-a3d9-58c36557fb63",
+      "name": "Code in JavaScript"
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "models/gemini-3-flash-preview",
+          "cachedResultName": "Gemini 3 Flash Preview",
+          "cachedResultUrl": ""
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "=You are a data analyst writing a daily sales update for a store manager.\n\nUse ONLY the numbers given in the data below. Do not calculate, estimate, or invent any number.\n\nRules:\n- If `has_alert` is true, start the message with \"ALERT:\" followed by the alert text on one line.\n- Then write exactly 3 short bullet insights (one line each, in simple English) covering total revenue/orders, top city/category, and any notable change vs normal or the previous day.\n- End with one line: \"Suggested action:\" followed by one practical next step based on the data.\n- Keep the entire message under 80 words.\n- No markdown headings, no bolding, no filler text. Output only the message.\n\nData:\n{{ JSON.stringify({ ...$json, chart_url: undefined }, null, 2) }}"
+            }
+          ]
+        },
+        "builtInTools": {},
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        544,
+        -80
+      ],
+      "id": "d73b1f74-9bff-4eaf-86e6-6e13dfa5cf9f",
+      "name": "Message a model",
+      "credentials": {
+        "googlePalmApi": {
+          "id": "kLeohNC1k2QZ0C0B",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "sendPhoto",
+        "chatId": "1101618978",
+        "file": "={{ $('Code in JavaScript').first().json.chart_url}}",
+        "additionalFields": {
+          "caption": "=Daily Sales Report ({{ $('Code in JavaScript').first().json.report_date }})  {{ $json.content.parts[0].text }}"
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.3,
+      "position": [
+        880,
+        48
+      ],
+      "id": "e740d370-af07-4ec1-ac6b-381203aa79c3",
+      "name": "Send a photo message",
+      "webhookId": "854a9d46-a155-4bde-9120-c8bf22a8c096",
+      "credentials": {
+        "telegramApi": {
+          "id": "ysSu7M5tMkZcfUlt",
+          "name": "Telegram account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript": {
+      "main": [
+        [
+          {
+            "node": "Message a model",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Message a model": {
+      "main": [
+        [
+          {
+            "node": "Send a photo message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "537de67f-166b-43b1-82c8-de2176ed2e5b",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "b2f914af49f3cb7484a9816c06fa36df373d967bcbd3f2e68677e83deed1f9e1"
+  },
+  "nodeGroups": [],
+  "id": "tEfn9SmjgR6OetBP",
+  "tags": []
+}
